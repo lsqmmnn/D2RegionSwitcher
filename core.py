@@ -493,6 +493,12 @@ def start_steam(steam_path):
     exe = os.path.join(steam_path, "steam.exe")
     if not os.path.isfile(exe):
         return False
+    # 优先通过 explorer.exe 拉起, 避免管理员权限的本程序把 Steam 也以管理员身份启动
+    try:
+        subprocess.Popen(["explorer.exe", exe], close_fds=True)
+        return True
+    except Exception:
+        pass
     try:
         subprocess.Popen([exe], cwd=steam_path, close_fds=True,
                          creationflags=DETACHED_PROCESS)

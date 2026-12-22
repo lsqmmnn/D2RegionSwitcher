@@ -94,6 +94,13 @@ class MainWindow(QWidget):
 
         self._build()
         self.refresh()
+        # 启动时预先写入 Steam CEF 调试标记文件, 若用户尚未开 Steam 则下次打开即直接生效
+        try:
+            sp = (self.snap.steam_path if self.snap else None) or core.find_steam_path()
+            if sp:
+                steam_cef.ensure_debug_flag(sp)
+        except Exception:
+            pass
         self.poller = Poller(self)
         self.poller.status.connect(self._on_proc_status)
         self.poller.start()
@@ -388,42 +395,32 @@ class MainWindow(QWidget):
             if not steam_done:
                 if not core.steam_running():
                     # Steam 未运行: 直接静默改写当前账号 localconfig.vdf, 无内存覆盖风险
-                    try:
-                        s_disk = core.snapshot()
-                        cur_acc = s_disk.current
-                        if cur_acc is not None and cur_acc.cfg_path:
-                            txt = core._read_text(cur_acc.cfg_path)
-                            new_txt, hit = core.set_launch_options(txt, region)
-                            if hit:
-                                core.write_text_atomic(cur_acc.cfg_path, new_txt, tag=".steam")
-                                new_val = core.apply_region(cur_acc.launch or "", region)
-                                payload["steam_launch"] = new_val
-                                payload["steam_region"] = region
-                                msgs.append(
-                                    f"已写入 Steam 配置({new_val})" if new_val else "已清空 Steam 启动项配置"
-                                )
-                                steam_done = True
-                            else:
-                                warns.append("未在 Steam 配置中找到 Dota 2 启动项")
-                        else:
-                            warns.append("未找到 Steam 账号配置")
-                    except Exception as e:  # noqa: BLE001
-                        logging.exception("offline vdf write failed")
-                        warns.append(f"写 Steam 配置失败：{e}")
+                    ok_vdf, m_vdf, new_val = self._write_vdf_offline(region)
+                    if ok_vdf:
+                        payload["steam_launch"] = new_val
+                        payload["steam_region"] = region
+                        msgs.append(m_vdf)
+                        steam_done = True
+                    else:
+                        warns.append(m_vdf)
                 else:
-                    # Steam 运行中但未开启 8080 调试端口 -> 回退剪贴板/手动提示
-                    hint = "重启 Steam 后将自动修改" if flag_ready else "未开启 Steam 调试端口"
+                    # Steam 运行中但未开启 8080 调试端口 -> 标记弹窗引导重启一次 Steam, 同时做兜底提示
+                    payload["steam_cef_needs_restart"] = True
+                    payload["steam_path"] = steam_path
+                    payload["steam_flag_ready"] = flag_ready
+                    payload["target_region"] = region
+                    hint = "需重启一次 Steam 开启自动修改" if flag_ready else "未能写入 Steam 调试配置"
                     if region == core.CN:
                         try:
                             if clip.set_text(core.CN_FLAG):
                                 msgs.append(f"已复制 {core.CN_FLAG}（{hint}）")
                             else:
-                                warns.append("写剪贴板失败")
+                                warns.append(f"写剪贴板失败（{hint}）")
                         except Exception as e:  # noqa: BLE001
                             logging.exception("clipboard failed")
                             warns.append(f"复制到剪贴板失败：{e}")
                     else:
-                        warns.append(f"请手动清空 Steam 启动项（{hint}）")
+                        warns.append(f"暂未自动清空启动项（{hint}）")
 
             # ---- 2. 雷神
             if not cfg_leg:
@@ -475,12 +472,138 @@ class MainWindow(QWidget):
                 self.tray.set_region(reg)
         if getattr(self, "_was_visible", False):
             self.show_panel()
+        needs_restart = isinstance(payload, dict) and payload.get("steam_cef_needs_restart")
         if ok:
-            self.flash(msg, U.C_OK, 7000)
+            self.flash(msg, U.C_WARN if needs_restart else U.C_OK, 8000)
             self.notify(msg)
         else:
             self._set_status(msg, U.C_WARN)
             self.notify(msg, error=True)
+        if needs_restart:
+            QTimer.singleShot(120, lambda p=dict(payload): self._prompt_steam_restart(p))
+
+    @staticmethod
+    def _write_vdf_offline(region):
+        """Steam 未运行时直接原子改写当前账号 localconfig.vdf。返回 (ok, msg, new_launch)"""
+        try:
+            s_disk = core.snapshot()
+            cur_acc = s_disk.current
+            if cur_acc is None or not cur_acc.cfg_path:
+                return False, "未找到 Steam 账号配置", ""
+            txt = core._read_text(cur_acc.cfg_path)
+            new_txt, hit = core.set_launch_options(txt, region)
+            if not hit:
+                return False, "未在 Steam 配置中找到 Dota 2 启动项", ""
+            core.write_text_atomic(cur_acc.cfg_path, new_txt, tag=".steam")
+            new_val = core.apply_region(cur_acc.launch or "", region)
+            msg = f"已写入 Steam 启动项（{new_val}）" if new_val else "已清空 Steam 启动项"
+            return True, msg, new_val
+        except Exception as e:  # noqa: BLE001
+            logging.exception("offline vdf write failed")
+            return False, f"写 Steam 配置失败：{e}", ""
+
+    def _prompt_steam_restart(self, payload):
+        """首次未开启 Steam 调试端口时，弹窗明确引导用户一键安全重启 Steam"""
+        if self._busy:
+            return
+        self.show_panel()
+        steam_path = payload.get("steam_path") or core.find_steam_path()
+        flag_ready = bool(payload.get("steam_flag_ready"))
+        region = payload.get("target_region") or core.SEA
+        target_desc = "添加 -perfectworld（国服）" if region == core.CN else "清空 -perfectworld（东南亚 / 国际服）"
+        fallback_tip = (
+            "本次已将 -perfectworld 复制到剪贴板，如需立即游玩可先手动粘贴。"
+            if region == core.CN
+            else "本次如需立即游玩东南亚服，可先在 Steam → Dota 2 属性中手动清空启动选项。"
+        )
+
+        box = QMessageBox(self)
+        box.setStyleSheet("")
+        box.setWindowModality(Qt.WindowModal)
+
+        if not flag_ready or not steam_path:
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("无法自动开启 Steam 调试端口")
+            box.setText(
+                "未能向 Steam 安装目录写入本地调试配置（.cef-enable-remote-debugging），"
+                "暂时无法自动修改 Dota 2 启动项。\n\n"
+                "请检查：\n"
+                "1. 是否已以管理员身份运行本程序；\n"
+                "2. Steam 是否已正常安装且目录可写入。\n\n"
+                f"{fallback_tip}"
+            )
+            box.addButton("我知道了", QMessageBox.AcceptRole)
+            box.exec()
+            return
+
+        if core.dota_running():
+            box.setIcon(QMessageBox.Information)
+            box.setWindowTitle("需要重启一次 Steam（检测到游戏运行中）")
+            box.setText(
+                "已为 Steam 写入自动修改启动项所需的配置（.cef-enable-remote-debugging），"
+                "但当前 Steam 尚未开启调试端口，暂时无法自动修改启动项。\n\n"
+                "检测到 Dota 2 正在运行，为避免强退游戏，本次不会自动重启 Steam。\n"
+                "请在本局结束后，手动彻底退出 Steam（点击左上角 Steam → 退出，不要只点右上角 ×）"
+                "并重新打开。重启生效后，以后切服将全程自动增删启动项，无需再重启。\n\n"
+                f"{fallback_tip}"
+            )
+            box.addButton("我知道了", QMessageBox.AcceptRole)
+            box.exec()
+            return
+
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("首次使用：需要重启一次 Steam")
+        box.setText(
+            "程序已在 Steam 目录写入本地调试配置（.cef-enable-remote-debugging），"
+            "需要重启一次 Steam 才能开启自动修改启动项功能。\n\n"
+            "• 重启生效后，以后每次切换「国服 / 东南亚」都会自动修改 Dota 2 启动项，全程无感，无需再重启 Steam。\n"
+            f"• 点击下方「立即重启 Steam 并自动切换」，程序会安全退出 Steam、自动为本次{target_desc}，然后重新打开 Steam。\n\n"
+            "（提示：如果重启 Steam 并登录完成后依然无法自动修改，请检查本机是否有其他软件占用了 8080 端口。）"
+        )
+        btn_restart = box.addButton("立即重启 Steam 并自动切换", QMessageBox.AcceptRole)
+        box.addButton("稍后我自己重启", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_restart)
+        box.exec()
+        if box.clickedButton() == btn_restart:
+            self._restart_steam_and_apply(steam_path, region)
+        else:
+            self.flash("请手动彻底退出并重启 Steam（左上角 Steam → 退出），重启后即可自动改启动项", U.C_WARN, 9000)
+
+    def _restart_steam_and_apply(self, steam_path, region):
+        if self._busy:
+            return
+        self._busy = True
+        for c in (self.card_cn, self.card_sea):
+            c.busy = True
+            c.update()
+        self._set_status("正在安全重启 Steam 并更新启动项，请稍候…", U.C_SEA)
+
+        def job():
+            payload = {}
+            if core.dota_running():
+                return False, "检测到 Dota 2 正在运行，已取消重启 Steam", payload
+            steam_cef.ensure_debug_flag(steam_path)
+            logging.info("restarting Steam at %s for region=%s", steam_path, region)
+            if not core.shutdown_steam(steam_path, timeout=35):
+                return False, "Steam 未能在 35 秒内退出，请手动点击 Steam 左上角「Steam → 退出」并重新打开", payload
+            ok_vdf, m_vdf, new_val = self._write_vdf_offline(region)
+            if ok_vdf:
+                payload["steam_launch"] = new_val
+                payload["steam_region"] = region
+            ok_start = core.start_steam(steam_path)
+            if not ok_start:
+                return False, f"{m_vdf}，但自动拉起 Steam 失败，请手动打开 Steam", payload
+            for _ in range(16):
+                if core.steam_running():
+                    break
+                time.sleep(0.5)
+            if ok_vdf:
+                return True, f"{m_vdf} · Steam 正在重新启动，登录完成后后续切服将全程自动生效", payload
+            return True, f"Steam 正在重新启动（{m_vdf}），登录完成后再次点击卡片即可自动修改", payload
+
+        self._worker = Worker(job, self)
+        self._worker.done.connect(self._job_done)
+        self._worker.start()
 
     # -------------------------------------------------------------- idle
     def _on_idle_timeout(self):
