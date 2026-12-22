@@ -17,6 +17,8 @@ import os
 import time
 import winreg
 
+import leigod_cdp
+
 import numpy as np
 from PIL import ImageGrab
 import ctypes
@@ -63,6 +65,11 @@ def running():
     return "leigod.exe" in core.running_processes()
 
 
+def cdp_available(port=None):
+    p = leigod_cdp.DEFAULT_PORT if port is None else port
+    return leigod_cdp.is_available(port=p)
+
+
 def hwnd():
     return user32.FindWindowW(CLASS, TITLE) or 0
 
@@ -91,15 +98,18 @@ def ensure_running(timeout=40.0, log=None):
     if not exe or not os.path.isfile(exe):
         return False
     import subprocess
+    cmd = [exe, *leigod_cdp.cdp_launch_args()]
     if log:
-        log(f"[雷神] 没在运行, 启动 {exe}")
+        log(f"[雷神] 没在运行, 启动 {' '.join(cmd)}")
     try:
-        subprocess.Popen([exe], cwd=os.path.dirname(exe))
+        subprocess.Popen(cmd, cwd=os.path.dirname(exe))
     except OSError:
         return False
     t0 = time.time()
     while time.time() - t0 < timeout:
         time.sleep(1.0)
+        if leigod_cdp.is_available(timeout=0.5):
+            return True
         if running() and hwnd():
             time.sleep(2.5)          # 等它把界面渲染出来
             return True
@@ -470,8 +480,18 @@ def apply(region, keep_window=False, log=None):
 
     if not installed():
         return False, "没有检测到雷神加速器"
-    if not ensure_running(log=logf):
-        return False, "雷神没启动起来"
+    was_running = running()
+    if not was_running:
+        if not ensure_running(log=logf):
+            return False, "雷神没启动起来"
+    if not was_running or leigod_cdp.is_available():
+        try:
+            leigod_cdp.wait_ready(timeout=25.0 if not was_running else 8.0, log=logf)
+            return leigod_cdp.apply(region, log=logf)
+        except leigod_cdp.CDPUnavailable as e:
+            logf(f"[雷神] CDP 不可用, 回退 UI 方案: {e}")
+    else:
+        logf("[雷神] 当前运行的雷神未开放 CDP 端口, 回退 UI 方案")
     h = wake()
     if not h:
         return False, "唤起雷神窗口失败"
@@ -567,6 +587,13 @@ def stop_only(pause_time=True, log=None):
             log(m)
     if not running():
         return False, "雷神没在运行"
+    if leigod_cdp.is_available():
+        try:
+            return leigod_cdp.stop_only(pause_time=pause_time, log=logf)
+        except leigod_cdp.CDPUnavailable as e:
+            logf(f"[雷神] CDP 不可用, 回退 UI 方案: {e}")
+    else:
+        logf("[雷神] 当前运行的雷神未开放 CDP 端口, 回退 UI 方案")
     h = wake()
     if not h:
         return False, "唤起雷神窗口失败"

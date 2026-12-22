@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
 import clip
 import core
 import leigod
+import steam_cef
 import ui as U
 
 MARGIN = 14          # 阴影留白
@@ -113,8 +114,8 @@ class MainWindow(QWidget):
 
         cards = QHBoxLayout()
         cards.setSpacing(10)
-        self.card_cn = U.RegionCard(core.CN, "国服", "点击复制启动项 · 关加速", "-perfectworld", U.C_CN)
-        self.card_sea = U.RegionCard(core.SEA, "东南亚", "点击开雷神加速 · 留空", "留空", U.C_SEA,
+        self.card_cn = U.RegionCard(core.CN, "国服", "自动设启动项 · 关加速", "-perfectworld", U.C_CN)
+        self.card_sea = U.RegionCard(core.SEA, "东南亚", "清空启动项 · 开雷神加速", "留空", U.C_SEA,
                                           mono=False)
         for c in (self.card_cn, self.card_sea):
             c.clicked.connect(self.switch_to)
@@ -243,6 +244,8 @@ class MainWindow(QWidget):
         elif cur is not None:
             name = "国服" if s.region == core.CN else "东南亚"
             self._set_status(f"当前：{name}", U.C_OK)
+            if self.tray:
+                self.tray.set_region(s.region)
         self._update_dot()
 
     @staticmethod
@@ -353,25 +356,74 @@ class MainWindow(QWidget):
         cfg_leg = bool(self.cfg.get("leigod_link", True))
         dota_on = self._dota_on
 
-        # 要去操作雷神窗口, 自己的面板先收起来, 免得挡住点击
-        self._was_visible = self.isVisible()
+        # 仅在需要回退 UI 截图点击雷神时才收起面板, CDP 后台控制不挡操作
+        need_hide = cfg_leg and leigod.running() and not leigod.cdp_available()
+        self._was_visible = self.isVisible() and need_hide
         if self._was_visible:
             self.hide()
 
         def job():
             msgs, warns = [], []
+            payload = {}
             logging.info("switch -> %s leg=%s dota=%s", region, cfg_leg, dota_on)
 
-            # ---- 1. 国服: 把 -perfectworld 放进剪贴板, Steam 不动, 由你自己粘贴
-            if region == core.CN:
-                try:
-                    if clip.set_text(core.CN_FLAG):
-                        msgs.append(f"已复制 {core.CN_FLAG} 到剪贴板")
+            # ---- 1. Steam 启动项: 优先 CEF 实时无感修改; 端口未开时按 Steam 运行态自动回退
+            snap_now = self.snap
+            steam_path = (snap_now.steam_path if snap_now else None) or core.find_steam_path()
+            flag_ready = steam_cef.ensure_debug_flag(steam_path)
+            steam_done = False
+            try:
+                ok_s, m_s, new_launch = steam_cef.apply_region(region, log=logging.info)
+                if ok_s:
+                    msgs.append(m_s)
+                    payload["steam_launch"] = new_launch
+                    payload["steam_region"] = region
+                    steam_done = True
+            except steam_cef.SteamCEFUnavailable as e:
+                logging.info("steam_cef unavailable (%s), falling back", e)
+            except Exception as e:  # noqa: BLE001
+                logging.exception("steam_cef failed, falling back")
+                warns.append(f"Steam CEF 异常，已回退：{e}")
+
+            if not steam_done:
+                if not core.steam_running():
+                    # Steam 未运行: 直接静默改写当前账号 localconfig.vdf, 无内存覆盖风险
+                    try:
+                        s_disk = core.snapshot()
+                        cur_acc = s_disk.current
+                        if cur_acc is not None and cur_acc.cfg_path:
+                            txt = core._read_text(cur_acc.cfg_path)
+                            new_txt, hit = core.set_launch_options(txt, region)
+                            if hit:
+                                core.write_text_atomic(cur_acc.cfg_path, new_txt, tag=".steam")
+                                new_val = core.apply_region(cur_acc.launch or "", region)
+                                payload["steam_launch"] = new_val
+                                payload["steam_region"] = region
+                                msgs.append(
+                                    f"已写入 Steam 配置({new_val})" if new_val else "已清空 Steam 启动项配置"
+                                )
+                                steam_done = True
+                            else:
+                                warns.append("未在 Steam 配置中找到 Dota 2 启动项")
+                        else:
+                            warns.append("未找到 Steam 账号配置")
+                    except Exception as e:  # noqa: BLE001
+                        logging.exception("offline vdf write failed")
+                        warns.append(f"写 Steam 配置失败：{e}")
+                else:
+                    # Steam 运行中但未开启 8080 调试端口 -> 回退剪贴板/手动提示
+                    hint = "重启 Steam 后将自动修改" if flag_ready else "未开启 Steam 调试端口"
+                    if region == core.CN:
+                        try:
+                            if clip.set_text(core.CN_FLAG):
+                                msgs.append(f"已复制 {core.CN_FLAG}（{hint}）")
+                            else:
+                                warns.append("写剪贴板失败")
+                        except Exception as e:  # noqa: BLE001
+                            logging.exception("clipboard failed")
+                            warns.append(f"复制到剪贴板失败：{e}")
                     else:
-                        warns.append("写剪贴板失败")
-                except Exception as e:  # noqa: BLE001
-                    logging.exception("clipboard failed")
-                    warns.append(f"复制到剪贴板失败：{e}")
+                        warns.append(f"请手动清空 Steam 启动项（{hint}）")
 
             # ---- 2. 雷神
             if not cfg_leg:
@@ -388,26 +440,39 @@ class MainWindow(QWidget):
                         "cn" if region == core.CN else "sea", log=logging.info)
                     (msgs if ok else warns).append(m)
                     if ok:
-                        self._accel_by_us = (region == core.SEA)
-                        self.cfg["accel_by_us"] = self._accel_by_us
-                        core.save_cfg(self.cfg)
+                        payload["accel_by_us"] = (region == core.SEA)
                 except Exception as e:  # noqa: BLE001
                     logging.exception("leigod apply failed")
                     warns.append(f"雷神操作异常：{e}")
 
-            return True, " · ".join(msgs + warns) or "已处理", None
+            return True, " · ".join(msgs + warns) or "已处理", payload
 
         self._worker = Worker(job, self)
         self._worker.done.connect(self._job_done)
         self._worker.start()
 
     def _job_done(self, result):
-        ok, msg, _payload = result
+        ok, msg, payload = result
+        if isinstance(payload, dict) and "accel_by_us" in payload:
+            self._accel_by_us = bool(payload["accel_by_us"])
+            self.cfg["accel_by_us"] = self._accel_by_us
+            core.save_cfg(self.cfg)
         self._busy = False
         for c in (self.card_cn, self.card_sea):
             c.busy = False
             c.update()
         self.refresh()
+        if isinstance(payload, dict) and "steam_launch" in payload and self.snap and self.snap.current:
+            lv = payload["steam_launch"]
+            reg = payload.get("steam_region") or core.detect_region(lv)
+            self.snap.current.launch = lv
+            self.snap.current.region = reg
+            for c, r in ((self.card_cn, core.CN), (self.card_sea, core.SEA)):
+                c.selected = (reg == r)
+                c.update()
+            self.info.row_launch.setValue(lv if lv else "（空，国际服）", "当前账号的启动项")
+            if self.tray:
+                self.tray.set_region(reg)
         if getattr(self, "_was_visible", False):
             self.show_panel()
         if ok:
@@ -430,14 +495,18 @@ class MainWindow(QWidget):
                 ok, m = leigod.stop_only(pause_time=True, log=logging.info)
             except Exception as e:  # noqa: BLE001
                 ok, m = False, f"暂停失败: {e}"
+            return ok, m, None
+
+        def done(r):
+            ok, m, _ = r
             if ok:
                 self._accel_by_us = False
                 self.cfg["accel_by_us"] = False
                 core.save_cfg(self.cfg)
-            return ok, m, None
+            self.flash(m, U.C_OK if ok else U.C_WARN, 6000)
 
         self._idle_worker = Worker(job, self)
-        self._idle_worker.done.connect(lambda r: self.flash(r[1], U.C_OK if r[0] else U.C_WARN, 6000))
+        self._idle_worker.done.connect(done)
         self._idle_worker.start()
 
     # ---------------------------------------------------------------- misc

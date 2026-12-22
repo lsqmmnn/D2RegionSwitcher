@@ -321,8 +321,13 @@ def read_launch_options(text):
 
 
 def apply_region(value: str, region: str) -> str:
-    """只保留区域标记, 其它自定义参数一律清掉"""
-    return CN_FLAG if region == CN else ""
+    """精确增删 -perfectworld 词元, 保留用户其它自定义启动参数"""
+    raw = (value or "").strip()
+    tokens = re.findall(r'"[^"]*"|\S+', raw)
+    kept = [t for t in tokens if t.strip('"').lower() != CN_FLAG]
+    if region == CN:
+        kept.append(CN_FLAG)
+    return " ".join(kept).strip()
 
 
 def detect_region(value: str) -> str:
