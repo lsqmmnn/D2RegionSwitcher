@@ -18,6 +18,7 @@ import time
 import winreg
 
 import leigod_cdp
+import local_guard as guard
 
 import numpy as np
 from PIL import ImageGrab
@@ -71,7 +72,8 @@ def cdp_available(port=None):
 
 
 def hwnd():
-    return user32.FindWindowW(CLASS, TITLE) or 0
+    h=user32.FindWindowW(CLASS,TITLE) or 0
+    return h if guard.verify_window(h) else 0
 
 
 def rect(h):
@@ -92,6 +94,7 @@ def _cloaked(h):
 
 def ensure_running(timeout=40.0, log=None):
     """雷神没运行就把它启动起来(本程序已是管理员权限, 不会再弹 UAC)"""
+    if not guard.allowed():return False
     if running():
         return True
     exe = exe_path()
@@ -210,6 +213,7 @@ def ready_state(h, log=None):
 # 截图 / 识别
 # --------------------------------------------------------------------------
 def grab(h):
+    if not guard.verify_window(h):raise RuntimeError("Window not verified")
     if not activate(h):
         raise RuntimeError("雷神窗口没在前台, 无法截图")
     l, t, r, b = rect(h)
@@ -404,11 +408,13 @@ def click(x, y):
 
 
 def click_box(h, box):
+    if not guard.verify_window(h) or user32.GetForegroundWindow()!=h:raise RuntimeError("Window not verified")
     l, t, _r, _b = rect(h)
     click(l + (box[0] + box[2]) / 2.0, t + (box[1] + box[3]) / 2.0)
 
 
 def click_win(h, x, y):
+    if not guard.verify_window(h) or user32.GetForegroundWindow()!=h:raise RuntimeError("Window not verified")
     l, t, _r, _b = rect(h)
     click(l + x, t + y)
 

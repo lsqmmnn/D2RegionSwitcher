@@ -1,14 +1,12 @@
-# Python 缓存
 __pycache__/
-*.py[cod]
+*.pyc
 .venv/
-venv/
-
-# 打包产物（体积大，可由 PyInstaller 重新生成）
 build/
 dist/
-*.spec
-
-# 本地运行产物
+build-temp/
+packaging-cache/
 *.log
-shots/
+*.bak
+*.vdf
+*.exe
+SignPath_准备材料/

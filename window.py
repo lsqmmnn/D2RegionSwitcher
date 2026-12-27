@@ -8,6 +8,9 @@ import time
 
 from PySide6.QtCore import (QEasingCurve, QPointF, QRectF, Qt, QThread, QTimer,
                             Signal)
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QUrl
+from PySide6.QtWidgets import QPushButton
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
@@ -16,6 +19,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
 import clip
 import core
 import leigod
+import local_guard as guard
 import steam_cef
 import ui as U
 
@@ -34,37 +38,31 @@ class Worker(QThread):
         try:
             r = self.fn()
         except Exception as e:  # noqa: BLE001
-            r = (False, f"操作失败：{e}", None)
+            r = (False, "操作失败；请核对本机客户端状态。", None)
         self.done.emit(r)
 
 
+import threading
+from pathlib import Path
+from rc_process import snapshot as read_names
+from dota_watch import DotaWatch
+
 class Poller(QThread):
-    status = Signal(bool, bool)
-
-    def __init__(self, parent=None):
+    status=Signal(object)
+    def __init__(self,parent=None):
         super().__init__(parent)
-        self._alive = True
-
-    def stop(self):
-        self._alive = False
-
+        self._stop=threading.Event()
+    def stop(self): self._stop.set()
     def run(self):
-        while self._alive:
-            try:
-                names = core.running_processes()
-                self.status.emit("steam.exe" in names, "dota2.exe" in names)
-            except Exception:
-                pass
-            for _ in range(40):
-                if not self._alive:
-                    return
-                self.msleep(100)
-
+        while not self._stop.is_set():
+            self.status.emit(read_names())
+            self._stop.wait(4)
 
 class MainWindow(QWidget):
     def __init__(self, cfg, tray=None):
         super().__init__()
         self.cfg = cfg
+        self.cfg.pop("game_bindings",None)
         self.tray = tray
         self.snap = None
         self._busy = False
@@ -76,10 +74,8 @@ class MainWindow(QWidget):
         self._idle_worker = None
         self._boot_worker = None
         self._boot_busy = False
-        self._accel_by_us = bool(cfg.get("accel_by_us", False))
-        self._idle_timer = QTimer(self)
-        self._idle_timer.setSingleShot(True)
-        self._idle_timer.timeout.connect(self._on_idle_timeout)
+        self._accel_by_us = False  # never trust a previous session
+        self._dota_watch = DotaWatch()
         self._flash_timer = QTimer(self)
         self._flash_timer.setSingleShot(True)
         self._flash_timer.timeout.connect(self._flash_expired)
@@ -94,13 +90,6 @@ class MainWindow(QWidget):
 
         self._build()
         self.refresh()
-        # 启动时预先写入 Steam CEF 调试标记文件, 若用户尚未开 Steam 则下次打开即直接生效
-        try:
-            sp = (self.snap.steam_path if self.snap else None) or core.find_steam_path()
-            if sp:
-                steam_cef.ensure_debug_flag(sp)
-        except Exception:
-            pass
         self.poller = Poller(self)
         self.poller.status.connect(self._on_proc_status)
         self.poller.start()
@@ -142,7 +131,7 @@ class MainWindow(QWidget):
         pl.setContentsMargins(14, 8, 14, 8)
         pl.setSpacing(0)
         self.t_leg = U.ToggleRow("联动雷神加速器", "切东南亚自动开加速，切国服自动关", True, U.C_OK)
-        self.t_idle = U.ToggleRow("退出游戏 5 分钟后暂停时长", "忘了关加速时不白跑时长", True, U.C_OK)
+        self.t_idle = U.ToggleRow("退出 Dota 2 五分钟后暂停时长", "仅限本工具本次开启的 Dota 2 加速", True, U.C_OK)
         self.t_boot = U.ToggleRow("开机自动启动", "随系统启动，常驻托盘", False, U.C_OK)
         self.t_leg.toggled.connect(self._on_leg_toggled)
         self.t_idle.toggled.connect(self._on_idle_toggled)
@@ -155,7 +144,13 @@ class MainWindow(QWidget):
                 pl.addWidget(ln)
             pl.addWidget(r)
         body.addWidget(panel)
-
+        footer=QHBoxLayout()
+        self.update_btn=QPushButton("检查新版本")
+        self.update_btn.clicked.connect(self.check_update)
+        self.github_btn=QPushButton("GitHub 项目")
+        self.github_btn.clicked.connect(self.open_project)
+        for button in (self.update_btn,self.github_btn): footer.addWidget(button)
+        body.addLayout(footer)
         # 状态栏
         st = QWidget()
         st.setFixedHeight(26)
@@ -176,6 +171,7 @@ class MainWindow(QWidget):
         self.t_leg.setChecked(bool(self.cfg.get("leigod_link", True)))
         self.t_idle.setChecked(bool(self.cfg.get("auto_pause", True)))
         self.t_boot.setChecked(core.autostart_enabled())
+        self.t_boot.setToolTip({"disabled_by_windows":"Windows 已禁用：请在 设置 → 应用 → 启动 中手动开启。","path_mismatch":"启动路径已失效，请重新打开本开关。","read_error":"无法核对注册表或当前程序路径。"}.get(core.boot_status().reason,"使用当前用户的 Windows 登录启动项，无需管理员权限。"))
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -269,20 +265,42 @@ class MainWindow(QWidget):
         else:
             self.title.set_status(U.C_DIMMER, "Steam 未运行")
 
-    def _on_proc_status(self, steam_on, dota_on):
-        changed = (steam_on != self._steam_on) or (dota_on != self._dota_on)
-        was_dota = self._dota_on
-        self._steam_on, self._dota_on = steam_on, dota_on
-        if changed:
-            self._update_dot()
-        if was_dota and not dota_on:
-            if self.t_idle.isChecked():
-                logging.info("Dota2 已退出, 5 分钟后暂停时长")
-                self._idle_timer.start(5 * 60 * 1000)
-        elif dota_on and not was_dota:
-            if self._idle_timer.isActive():
-                logging.info("Dota2 重新启动, 取消暂停计时")
-                self._idle_timer.stop()
+    def _on_proc_status(self,names):
+        if names is None:
+            self._dota_watch.reset()
+            return
+        steam_on,dota_on="steam.exe" in names,"dota2.exe" in names
+        changed=steam_on!=self._steam_on or dota_on!=self._dota_on
+        self._steam_on,self._dota_on=steam_on,dota_on
+        if changed:self._update_dot()
+        if self._dota_watch.update(dota_on,self._watch_enabled()):
+            self._on_idle_timeout()
+
+    def _watch_enabled(self):
+        return (guard.allowed() and not self._busy and self._accel_by_us and self.t_idle.isChecked()
+                and self.t_leg.isChecked())
+    def sync_watch(self):
+        if hasattr(self,"_dota_watch"): self._dota_watch.reset()
+
+    def open_project(self):
+        QDesktopServices.openUrl(QUrl("https://github.com/lsqmmnn/D2RegionSwitcher"))
+    def check_update(self):
+        if getattr(self,"_update_worker",None) and self._update_worker.isRunning(): return
+        self.update_btn.setEnabled(False)
+        def job():
+            from updates import check_and_stage,UpdateUnavailable,UpdateError
+            try:
+                file=check_and_stage("1.1.3",Path(os.environ.get("LOCALAPPDATA") or Path.home())/"D2RegionSwitcherFullRC"/"updates")
+                return True,"新版已验签，单独保存在："+str(file)+"。当前版本未替换。",None
+            except UpdateUnavailable as e: return False,("正式签名发布渠道尚未启用，本次未下载。" if "identity" in str(e) else "当前已是最新版本。"),None
+            except UpdateError: return False,"未取得可信的新版本；当前程序未变。",None
+        def done(result):
+            ok,msg,_=result
+            self.update_btn.setEnabled(True)
+            QMessageBox.information(self,"软件更新",msg)
+        self._update_worker=Worker(job,self)
+        self._update_worker.done.connect(done)
+        self._update_worker.start()
 
     def _set_status(self, text, color=U.C_DIM):
         self.lb_status.setText(
@@ -302,10 +320,12 @@ class MainWindow(QWidget):
     # ---------------------------------------------------------------- settings
     def _on_leg_toggled(self, v):
         self.cfg["leigod_link"] = v
+        self.sync_watch()
         core.save_cfg(self.cfg)
 
     def _on_idle_toggled(self, v):
         self.cfg["auto_pause"] = v
+        self.sync_watch()
         core.save_cfg(self.cfg)
 
     def _on_boot_toggled(self, v):
@@ -332,7 +352,8 @@ class MainWindow(QWidget):
             self.flash("已开启开机自启" if v else "已关闭开机自启", U.C_OK, 4000)
         else:
             self.flash("设置失败（安全软件可能拦了计划任务）", U.C_WARN, 5000)
-            self.t_boot.setChecked(not v)
+            self.t_boot.setChecked(core.autostart_enabled())
+        self.t_boot.setToolTip({"disabled_by_windows":"Windows 已禁用：请在 设置 → 应用 → 启动 中手动开启。","path_mismatch":"启动路径已失效，请重新打开本开关。","read_error":"无法核对注册表或当前程序路径。"}.get(core.boot_status().reason,"使用当前用户的 Windows 登录启动项，无需管理员权限。"))
 
     def set_account(self, accid):
         self.cfg["account"] = accid
@@ -346,6 +367,7 @@ class MainWindow(QWidget):
 
     def sync_settings(self):
         self.t_boot.setChecked(core.autostart_enabled())
+        self.t_boot.setToolTip({"disabled_by_windows":"Windows 已禁用：请在 设置 → 应用 → 启动 中手动开启。","path_mismatch":"启动路径已失效，请重新打开本开关。","read_error":"无法核对注册表或当前程序路径。"}.get(core.boot_status().reason,"使用当前用户的 Windows 登录启动项，无需管理员权限。"))
 
     # ---------------------------------------------------------------- switch
     def switch_to(self, region):
@@ -354,7 +376,12 @@ class MainWindow(QWidget):
         self._start_job(region, "国服" if region == core.CN else "东南亚")
 
     def _start_job(self, region, name):
+        if not guard.allowed():
+            answer=QMessageBox.question(self,"本次会话：第三方客户端本地联动许可","本功能使用 Steam / 雷神非公开的本地调试接口，可能创建 Steam 本地调试标记或以调试方式启动雷神；也可能在必要时将雷神窗口置前并执行图像识别点击。接口不保证由厂商支持，即使仅本机监听也存在风险。工具会验证监听地址和程序归属，退出时仅移除本次创建且未变更的标记；已经开启的调试监听可能要正常退出相关客户端才消失。本次确认才允许联动，不会后台静默启用。是否同意？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
+            if answer!=QMessageBox.Yes:return
+            guard.allow()
         self._busy = True
+        self.sync_watch()
         for c in (self.card_cn, self.card_sea):
             c.busy = True
             c.update()
@@ -455,6 +482,7 @@ class MainWindow(QWidget):
             self.cfg["accel_by_us"] = self._accel_by_us
             core.save_cfg(self.cfg)
         self._busy = False
+        self.sync_watch()
         for c in (self.card_cn, self.card_sea):
             c.busy = False
             c.update()
@@ -573,6 +601,7 @@ class MainWindow(QWidget):
         if self._busy:
             return
         self._busy = True
+        self.sync_watch()
         for c in (self.card_cn, self.card_sea):
             c.busy = True
             c.update()
@@ -607,14 +636,17 @@ class MainWindow(QWidget):
 
     # -------------------------------------------------------------- idle
     def _on_idle_timeout(self):
-        if self._dota_on or not self._accel_by_us or not self.t_idle.isChecked():
+        if self._dota_on or not self._watch_enabled():
             return
-        if not leigod.running():
+        names=read_names()
+        if names is None or "dota2.exe" in names or "leigod.exe" not in names:
             return
         self.flash("已退出游戏 5 分钟，正在暂停雷神时长…", U.C_OK, 8000)
 
         def job():
             try:
+                names=read_names()
+                if names is None or "dota2.exe" in names: return False,"Dota 2 状态变化，取消暂停。",None
                 ok, m = leigod.stop_only(pause_time=True, log=logging.info)
             except Exception as e:  # noqa: BLE001
                 ok, m = False, f"暂停失败: {e}"
@@ -632,7 +664,6 @@ class MainWindow(QWidget):
         self._idle_worker.done.connect(done)
         self._idle_worker.start()
 
-    # ---------------------------------------------------------------- misc
     def notify(self, msg, error=False):
         if self.tray:
             self.tray.showMessage("DOTA 2 服务器切换", msg,

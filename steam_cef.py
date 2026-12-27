@@ -9,6 +9,7 @@ import time
 import urllib.request
 
 import leigod_cdp
+import local_guard as guard
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -29,15 +30,7 @@ def ensure_debug_flag(steam_path: str | None) -> bool:
     """在 Steam 根目录放置 .cef-enable-remote-debugging 空文件，重启 Steam 后生效"""
     if not steam_path or not os.path.isdir(steam_path):
         return False
-    flag_path = os.path.join(steam_path, DEBUG_FLAG_FILE)
-    if os.path.isfile(flag_path):
-        return True
-    try:
-        with open(flag_path, "wb"):
-            pass
-        return True
-    except OSError:
-        return False
+    return guard.mark(os.path.join(steam_path, DEBUG_FLAG_FILE))
 
 
 def compute_launch_options(current: str | None, region: str) -> str:
@@ -51,9 +44,7 @@ def compute_launch_options(current: str | None, region: str) -> str:
 
 
 def _http_get_json(url: str, timeout: float = 0.8):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(url, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    return guard.read_json(url,timeout)
 
 
 def find_shared_js_target(
@@ -66,10 +57,9 @@ def find_shared_js_target(
         try:
             data = _http_get_json(f"http://{host}:{port}{path}", timeout=timeout)
             if isinstance(data, list):
-                for t in data:
-                    if t.get("title") == "SharedJSContext" and t.get("webSocketDebuggerUrl"):
-                        return t
-                raise SteamCEFUnavailable(f"Steam CEF {host}:{port} 未找到 SharedJSContext")
+                matches=[t for t in data if isinstance(t,dict) and t.get("title")=="SharedJSContext" and t.get("webSocketDebuggerUrl")]
+                if len(matches)!=1:raise SteamCEFUnavailable("Unrecognized or ambiguous Steam page")
+                return matches[0]
         except SteamCEFUnavailable:
             raise
         except Exception as e:
@@ -145,6 +135,7 @@ def read_launch_options(
     host: str = DEFAULT_HOST,
     timeout: float = 4.0,
 ) -> str:
+    if appid != DOTA_APPID: raise SteamCEFUnavailable("Only Dota 2 allowed")
     target = find_shared_js_target(port=port, host=host, timeout=min(timeout, 1.0))
     ws_url = target["webSocketDebuggerUrl"]
     try:
@@ -168,6 +159,7 @@ def set_launch_options(
     host: str = DEFAULT_HOST,
     timeout: float = 5.0,
 ) -> str:
+    if appid != DOTA_APPID: raise SteamCEFUnavailable("Only Dota 2 allowed")
     target = find_shared_js_target(port=port, host=host, timeout=min(timeout, 1.0))
     ws_url = target["webSocketDebuggerUrl"]
     try:
@@ -198,6 +190,7 @@ def apply_region(
     host: str = DEFAULT_HOST,
     log=None,
 ) -> tuple[bool, str, str]:
+    if appid != DOTA_APPID: raise SteamCEFUnavailable("Only Dota 2 allowed")
     """通过 Steam CEF 实时设置 Dota 2 启动项。
 
     返回: (ok, message, new_launch_options)

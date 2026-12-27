@@ -18,7 +18,7 @@ import core
 import ui as U
 from window import MainWindow
 
-APP_KEY = "D2RegionSwitcher.single.1"
+APP_KEY = "D2RegionSwitcher.full.rc.1"
 
 
 def _icon(name):
@@ -69,13 +69,16 @@ class Tray(QSystemTrayIcon):
         a4 = self.menu.addAction(("✓ " if boot else "    ") + "开机自动启动")
         a4.triggered.connect(lambda: self._toggle_boot())
         self.menu.addSeparator()
+        self.menu.addAction("项目主页 · GitHub", self.win.open_project)
+        self.menu.addAction("检查新版本", self.win.check_update)
         a5 = self.menu.addAction("退出")
         a5.triggered.connect(self._quit)
 
     def _toggle_boot(self):
         try:
             new = not core.autostart_enabled()
-            core.set_autostart(new)
+            if not core.set_autostart(new):
+                raise RuntimeError("请检查 Windows 设置 → 应用 → 启动；本工具不会覆盖系统禁用。")
             self.win.sync_settings()
             self.showMessage("DOTA 2 服务器切换",
                              "已开启开机自启" if new else "已关闭开机自启",
@@ -85,58 +88,25 @@ class Tray(QSystemTrayIcon):
 
     def _quit(self):
         self.win.poller.stop()
+        # A bounded UI observation may be in flight: never destroy a running QThread.
         self.hide()
-        self.app.quit()
+        def finish():
+            jobs=[getattr(self.win,k,None) for k in ("poller","_worker","_boot_worker","_update_worker","_idle_worker")]
+            if any(j is not None and j.isRunning() for j in jobs): QTimer.singleShot(100,finish)
+            else:
+                import local_guard
+                local_guard.cleanup()
+                self.app.quit()
+        finish()
 
 
 def _setup_log():
-    base = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
-                        "D2RegionSwitcher")
-    try:
-        os.makedirs(base, exist_ok=True)
-        path = os.path.join(base, "app.log")
-        if os.path.isfile(path) and os.path.getsize(path) > 800_000:
-            os.replace(path, path + ".old")
-        logging.basicConfig(filename=path, level=logging.INFO,
-                            format="%(asctime)s %(levelname)s %(message)s",
-                            encoding="utf-8")
-    except Exception:
-        pass
-
-    def hook(t, v, tb):
-        logging.error("未捕获异常:\n%s", "".join(traceback.format_exception(t, v, tb)))
-        sys.__excepthook__(t, v, tb)
-
-    sys.excepthook = hook
-
-
-def is_admin():
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
-def elevate_if_needed():
-    """雷神以管理员权限运行, 普通权限碰不了它 -> 启动时自动提权"""
-    if is_admin():
-        return True
-    if "--no-elevate" in sys.argv or not getattr(sys, "frozen", False):
-        return True
-    args = " ".join(f'"{a}"' if " " in a else a for a in sys.argv[1:]
-                    if a != "--no-elevate")
-    try:
-        r = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable,
-                                                args, None, 1)
-        return int(r) <= 32
-    except Exception:
-        return True
-
+    # No persistent diagnostic logs; errors can contain local configuration.
+    logging.getLogger().addHandler(logging.NullHandler())
+    logging.getLogger().setLevel(logging.CRITICAL+1)
 
 def main():
     _setup_log()
-    if not elevate_if_needed():
-        return 0
     logging.info("启动, args=%s", sys.argv)
     app = QApplication(sys.argv)
     app.setApplicationName("DOTA 2 服务器切换")
@@ -196,8 +166,14 @@ def main():
     if not silent:
         win.show_panel()
         win.center_on_screen() if hasattr(win, "center_on_screen") else None
-    return app.exec()
+    try: return app.exec()
+    finally:
+        import local_guard
+        local_guard.cleanup()
 
 
 if __name__ == "__main__":
+    if "--rc-smoke" in sys.argv:
+        from rc_smoke import run
+        sys.exit(run())
     sys.exit(main())

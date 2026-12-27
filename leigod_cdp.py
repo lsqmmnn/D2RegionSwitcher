@@ -13,6 +13,8 @@ import time
 import urllib.parse
 import urllib.request
 
+import local_guard as guard
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 19222
 
@@ -33,6 +35,7 @@ class CDPError(RuntimeError):
 
 def cdp_launch_args(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> list[str]:
     """实测 11.0.23 必须带 --debug-app 才会保留调试端口"""
+    if not guard.allowed() or host!=DEFAULT_HOST or port!=DEFAULT_PORT: raise CDPUnavailable("Not authorized")
     return [
         "--debug-app",
         f"--remote-debugging-port={int(port)}",
@@ -41,9 +44,7 @@ def cdp_launch_args(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> list[
 
 
 def _http_get_json(url: str, timeout: float = 1.5):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(url, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    return guard.read_json(url,timeout)
 
 
 def fetch_targets(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST, timeout: float = 1.5) -> list[dict]:
@@ -61,12 +62,9 @@ def find_page_target(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST, timeout
     if not pages:
         raise CDPUnavailable(f"CDP 端口 {host}:{port} 未找到可用 page target")
 
-    for t in pages:
-        url = str(t.get("url", ""))
-        title = str(t.get("title", ""))
-        if "renderer.asar" in url or "雷神" in title:
-            return t
-    return pages[0]
+    matches=[t for t in pages if "renderer.asar" in str(t.get("url","")) or "雷神" in str(t.get("title",""))]
+    if len(matches)!=1:raise CDPUnavailable("Unrecognized or ambiguous LeiGod page")
+    return matches[0]
 
 
 def is_available(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST, timeout: float = 0.8) -> bool:
@@ -81,16 +79,18 @@ class SimpleCDPClient:
     """极简本地 WebSocket CDP 客户端（仅用于 Runtime.evaluate）"""
 
     def __init__(self, ws_url: str, timeout: float = 10.0):
-        u = urllib.parse.urlparse(ws_url)
-        if u.scheme != "ws":
-            raise CDPError(f"不支持的 WebSocket 协议: {u.scheme}")
-        host = u.hostname or DEFAULT_HOST
-        port = u.port or 80
-        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        try:
+            u=guard.validate_url(ws_url)
+            host,port=u.hostname,u.port
+            path=u.path
+            owner=guard.check_owner(port,host)
+        except Exception as e:raise CDPUnavailable("Local endpoint denied") from e
 
         try:
             self.sock = socket.create_connection((host, port), timeout=timeout)
             self.sock.settimeout(timeout)
+            if guard.check_owner(port,host)!=owner:
+                self.sock.close();raise CDPUnavailable("Endpoint owner changed")
         except OSError as e:
             raise CDPUnavailable(f"连接 CDP WebSocket 失败: {e}") from e
 
@@ -114,6 +114,7 @@ class SimpleCDPClient:
                 if not chunk:
                     raise CDPUnavailable("WebSocket 握手提前关闭")
                 hdr.extend(chunk)
+                if len(hdr)>65536:raise CDPUnavailable("Invalid handshake header")
             sep = hdr.index(b"\r\n\r\n")
             head_txt = hdr[:sep].decode("latin1", errors="replace")
             self._buf.extend(hdr[sep + 4:])

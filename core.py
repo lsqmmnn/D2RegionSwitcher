@@ -370,7 +370,7 @@ def set_launch_options(text, region, new_value=None):
 
 def backup_dir():
     base = os.environ.get("APPDATA") or tempfile.gettempdir()
-    d = os.path.join(base, "D2RegionSwitcher", "backup")
+    d = os.path.join(base, "D2RegionSwitcherFullRC", "backup")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -400,16 +400,9 @@ def write_text_atomic(path, text, keep_backup=True, tag=""):
             return
         except PermissionError:
             time.sleep(0.4)
-    try:
-        with open(path, "wb") as f:
-            f.write(data)
-        os.remove(tmp)
-    except OSError as e:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise e
+    try: os.remove(tmp)
+    except OSError: pass
+    raise OSError("Atomic replacement failed; original retained")
 
 
 # --------------------------------------------------------------------------
@@ -510,131 +503,20 @@ def start_steam(steam_path):
 # --------------------------------------------------------------------------
 # 开机自启
 # --------------------------------------------------------------------------
-def _launch_target():
-    if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
-    script = os.path.abspath(getattr(sys.modules.get("__main__"), "__file__", "") or "")
-    if not script.lower().endswith(".py"):
-        script = os.path.abspath(sys.argv[0]) if sys.argv and not sys.argv[0].startswith("-") else ""
-    pyw = sys.executable.replace("python.exe", "pythonw.exe")
-    if not os.path.isfile(pyw):
-        pyw = sys.executable
-    return f'"{pyw}" "{script}"' if script else f'"{pyw}"'
-
-
-def autostart_command():
-    return _launch_target() + " --silent"
-
-
-def autostart_enabled():
-    v = _reg_str(winreg.HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE)
-    return bool(v)
-
-
-TASK_NAME = "D2RegionSwitcher"
-
-
-def _schtasks(args, timeout=8):
-    try:
-        return subprocess.run(["schtasks"] + args, capture_output=True, text=True,
-                              encoding="gbk", errors="replace",
-                              creationflags=CREATE_NO_WINDOW, timeout=timeout)
-    except Exception:
-        return None
-
-
-def _task_exists():
-    r = _schtasks(["/query", "/tn", TASK_NAME])
-    return bool(r and r.returncode == 0)
-
-
-def autostart_value():
-    return _reg_str(winreg.HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE)
-
-
-def _set_run_value(v):
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                        winreg.KEY_SET_VALUE) as k:
-        winreg.SetValueEx(k, RUN_VALUE, 0, winreg.REG_SZ, v)
-
-
-def _del_run_value():
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                            winreg.KEY_SET_VALUE) as k:
-            winreg.DeleteValue(k, RUN_VALUE)
-    except OSError:
-        pass
-
-
-def autostart_enabled():
-    """注册表有值, 或上次成功设置过计划任务 -> 视为已开启
-    (每次查 schtasks 会很慢, 还容易被安全软件卡住, 所以用配置里的标记兜底)"""
-    if autostart_value():
-        return True
-    try:
-        return bool(load_cfg().get("autostart_on"))
-    except Exception:
-        return False
-
-
+from rc_startup import RunEntry, inspect as inspect_boot, launch_cmd, toggle, Status
+def boot_status():
+    try: return inspect_boot(RunEntry("D2RegionSwitcherFullRC"),launch_cmd())
+    except (ValueError,OSError): return Status(False,"read_error")
+def autostart_enabled(): return boot_status().active
 def set_autostart(on):
-    """优先计划任务(最高权限登录启动, 不弹 UAC); 被安全软件拦住时退回 Run 项"""
-    cfg = load_cfg()
-    if on:
-        target = autostart_command()
-        ok = False
-        try:
-            r = _schtasks(["/create", "/tn", TASK_NAME, "/tr", target,
-                           "/sc", "onlogon", "/rl", "HIGHEST", "/f"])
-            if r is not None and r.returncode == 0:
-                ok = True
-                _del_run_value()
-                logging.info("autostart: task created")
-            else:
-                logging.warning("autostart: schtasks failed rc=%s err=%s",
-                                getattr(r, "returncode", None),
-                                (getattr(r, "stderr", "") or "")[:200])
-        except Exception:
-            logging.exception("autostart: schtasks exception")
-        if not ok:
-            try:
-                _set_run_value(target)
-                ok = True
-                logging.info("autostart: fell back to HKCU Run")
-            except OSError:
-                logging.exception("autostart: run key failed")
-        cfg["autostart_on"] = ok
-        save_cfg(cfg)
-        return ok
-    try:
-        _schtasks(["/delete", "/tn", TASK_NAME, "/f"])
-    except Exception:
-        pass
-    _del_run_value()
-    cfg["autostart_on"] = False
-    save_cfg(cfg)
-    return True
+    try: result=toggle(RunEntry("D2RegionSwitcherFullRC"),launch_cmd(),on)
+    except (ValueError,OSError): return False
+    return result.active if on else result.reason == "not_registered"
+def refresh_autostart(): pass
 
-
-def refresh_autostart():
-    """exe 被移动/改名后, 把自启项指回新位置"""
-    if not autostart_enabled():
-        return
-    cfg = load_cfg()
-    here = sys.executable if getattr(sys, "frozen", False) else sys.argv[0]
-    if cfg.get("autostart_exe") != here:
-        if set_autostart(True):
-            cfg["autostart_exe"] = here
-            save_cfg(cfg)
-
-
-# --------------------------------------------------------------------------
-# 设置持久化
-# --------------------------------------------------------------------------
 def config_path():
     base = os.environ.get("APPDATA") or tempfile.gettempdir()
-    d = os.path.join(base, "D2RegionSwitcher")
+    d = os.path.join(base, "D2RegionSwitcherFullRC")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "config.json")
 
